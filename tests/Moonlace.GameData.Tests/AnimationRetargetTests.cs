@@ -272,4 +272,175 @@ public sealed class AnimationRetargetTests : IDisposable
         await Assert.ThrowsAsync<AnimationRetargetException>(
             () => retargeter.RetargetAsync(pmp, binding, same, Path.Combine(_tempRoot, "noop.pmp")));
     }
+
+    // ---- one target for the whole mod, every race included ----
+
+    private const string LoopKey = "emote/loop_emot24_loop"; // Wring Hands: only c0101, c0901 and c1101 have files
+    private const string PairedLoopKey = "emote/loop_emot23_loop"; // has separate intro files, unlike Wring Hands
+    private const string PairedStartKey = "emote/loop_emot23_start";
+
+    private static readonly string[] PlayableRaces =
+        Enumerable.Range(1, 18).Select(i => $"{i:D2}01").ToArray();
+
+    private byte[] Vanilla(string path) => _service.Lumina.GetFile(path)!.Data;
+
+    /// <summary>The race's vanilla pap with a recognizable last byte, so tests can tell whose file went where.</summary>
+    private byte[] Marked(string race, string key, byte marker)
+    {
+        var bytes = (byte[])Vanilla(PapPath(race, key)).Clone();
+        bytes[^1] = marker;
+        return bytes;
+    }
+
+    private async Task<(AnimationRetargetReport Report, Dictionary<string, byte[]> Files)> RetargetAll(
+        Dictionary<string, byte[]> files, string destinationKey)
+    {
+        var (catalog, retargeter) = CreateStack();
+        var pmp = WritePmp(files);
+        var output = Path.Combine(_tempRoot, "all-" + Guid.NewGuid().ToString("N")[..8] + ".pmp");
+        var report = await retargeter.RetargetAllAsync(
+            pmp, (await retargeter.AnalyzeAsync(pmp)).Bindings, catalog.Describe(destinationKey), output);
+        return (report, ReadPmp(output));
+    }
+
+    [SkippableFact]
+    public void RaceFallbackMatchesTheGamesDeformerTree()
+    {
+        Skip.IfNot(TryInit());
+        var data = Vanilla("chara/xls/boneDeformer/human.pbd");
+        var count = BitConverter.ToInt32(data, 0);
+        var entries = Enumerable.Range(0, count)
+            .Select(i => (Race: BitConverter.ToUInt16(data, 4 + i * 12), Node: BitConverter.ToUInt16(data, 6 + i * 12)))
+            .ToArray();
+        int Link(int node, int field) => BitConverter.ToInt16(data, 4 + count * 12 + node * 8 + field * 2);
+
+        foreach (var race in PlayableRaces)
+        {
+            var expected = new List<string>();
+            for (int node = entries.Single(e => e.Race == int.Parse(race)).Node; node >= 0; node = Link(node, 0))
+                expected.Add($"{entries[Link(node, 3)].Race:D4}");
+            Assert.Equal(expected, AnimationRaces.FallbackChain(race));
+        }
+    }
+
+    [SkippableFact]
+    public async Task AModOnSharedRaceFilesReachesEveryRaceOfTheNewEmote()
+    {
+        Skip.IfNot(TryInit());
+        var (report, files) = await RetargetAll(new Dictionary<string, byte[]>
+        {
+            [PapPath("0101", LoopKey)] = Marked("0101", LoopKey, 1),
+            [PapPath("0901", LoopKey)] = Marked("0901", LoopKey, 9),
+            [PapPath("1101", LoopKey)] = Marked("1101", LoopKey, 11),
+        }, SourceKey);
+
+        // Dance has a file for all 18; before, 15 of them kept playing vanilla.
+        Assert.Equal(PlayableRaces.Select(r => PapPath(r, SourceKey)), files.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(15, report.RacesFilledIn);
+        Assert.Empty(report.Warnings);
+
+        foreach (var race in PlayableRaces)
+        {
+            // Roegadyn ♂ and Hrothgar ♂ share a body, so do the Lalafell.
+            var expected = race is "0901" or "1501" ? 9 : race is "1101" or "1201" ? 11 : 1;
+            var moved = files[PapPath(race, SourceKey)];
+            Assert.Equal(expected, moved[^1]);
+            Assert.Equal(PapAnimations.ReadNames(Vanilla(PapPath(race, SourceKey)))[0], PapAnimations.ReadNames(moved)[0]);
+        }
+    }
+
+    [SkippableFact]
+    public async Task RacesTheModNeverTouchedStayVanilla()
+    {
+        Skip.IfNot(TryInit());
+        // Dance gives every race its own file, so a c1401 mod is for Au Ra ♀ only.
+        var (report, files) = await RetargetAll(new Dictionary<string, byte[]>
+        {
+            [PapPath("1401", SourceKey)] = Marked("1401", SourceKey, 14),
+        }, DestinationKey);
+
+        Assert.Equal(PapPath("1401", DestinationKey), Assert.Single(files.Keys));
+        Assert.Contains(report.Warnings, w => w.Contains("only Au Ra ♀ will play the mod"));
+    }
+
+    [SkippableFact]
+    public async Task ARaceWithoutItsOwnFileOnTheNewEmoteUsesTheSharedOne()
+    {
+        Skip.IfNot(TryInit());
+        // Wring Hands has no c1401 file: Au Ra ♀ plays c0101, so that is the one to replace.
+        var (report, files) = await RetargetAll(new Dictionary<string, byte[]>
+        {
+            [PapPath("1401", SourceKey)] = Marked("1401", SourceKey, 14),
+        }, LoopKey);
+
+        Assert.Equal(14, files[PapPath("0101", LoopKey)][^1]);
+        Assert.DoesNotContain(PapPath("0901", LoopKey), files.Keys);
+        Assert.Contains(report.Warnings, w => w.Contains("Midlander ♂") && w.Contains("will play the mod too"));
+    }
+
+    [SkippableFact]
+    public async Task PartsOfTheSameEmoteFollowOntoTheMatchingParts()
+    {
+        Skip.IfNot(TryInit());
+        var (_, files) = await RetargetAll(new Dictionary<string, byte[]>
+        {
+            [PapPath("0101", PairedLoopKey)] = Marked("0101", PairedLoopKey, 1),
+            [PapPath("0101", PairedStartKey)] = Marked("0101", PairedStartKey, 2),
+        }, "emote/loop_emot08_loop");
+
+        Assert.Equal(1, files[PapPath("0101", "emote/loop_emot08_loop")][^1]);
+        Assert.Equal(2, files[PapPath("0101", "emote/loop_emot08_start")][^1]);
+        Assert.DoesNotContain(files.Keys, k => k.Contains("emot23"));
+
+        // Poses without an Emote row are paired by name.
+        var (catalog, _) = CreateStack();
+        Assert.Equal("emote/pose06_start", catalog.FindPart("emote/pose06_loop", AnimationPart.Start));
+        Assert.Null(catalog.FindPart(DestinationKey, AnimationPart.Start));
+    }
+
+    [SkippableFact]
+    public async Task UnrelatedAnimationsDoNotFightOverTheTarget()
+    {
+        Skip.IfNot(TryInit());
+        const string target = "emote/bow";
+        const string prop = "chara/weapon/w1911/animation/a0001/wp_common/resident/weapon.pap";
+        var (report, files) = await RetargetAll(new Dictionary<string, byte[]>
+        {
+            [PapPath("0101", DestinationKey)] = Marked("0101", DestinationKey, 1),
+            [PapPath("0101", SourceKey)] = Marked("0101", SourceKey, 2),
+            [prop] = [1, 2, 3],
+        }, target);
+
+        // Cheer comes first and takes the target, dance has no place left, the prop stays.
+        Assert.Equal(1, files[PapPath("0101", target)][^1]);
+        Assert.DoesNotContain(files.Keys, k => k.EndsWith(SourceKey + ".pap", StringComparison.Ordinal));
+        Assert.Contains(report.Warnings, w => w.Contains(SourceKey) && w.Contains("left out"));
+        Assert.Equal([1, 2, 3], files[prop]);
+    }
+
+    [SkippableFact]
+    public async Task OneAnimationForManyRacesIsPackagedOnce()
+    {
+        Skip.IfNot(TryInit());
+        var (catalog, retargeter) = CreateStack();
+        var pmp = WritePmp(new Dictionary<string, byte[]> { [PapPath("0101", LoopKey)] = Marked("0101", LoopKey, 1) });
+        var output = Path.Combine(_tempRoot, "shared.pmp");
+        await retargeter.RetargetAllAsync(
+            pmp, (await retargeter.AnalyzeAsync(pmp)).Bindings, catalog.Describe(DestinationKey), output);
+
+        Assert.True(ReadPmp(output).Count > 10);
+        using var zip = ZipFile.OpenRead(output);
+        Assert.Single(zip.Entries, e => e.FullName.StartsWith("files/", StringComparison.Ordinal));
+    }
+
+    [SkippableFact]
+    public async Task MovingTheWholeModOntoItsOwnEmoteIsRefused()
+    {
+        Skip.IfNot(TryInit());
+        await Assert.ThrowsAsync<AnimationRetargetException>(() => RetargetAll(new Dictionary<string, byte[]>
+        {
+            [PapPath("0101", PairedLoopKey)] = Marked("0101", PairedLoopKey, 1),
+            [PapPath("0101", PairedStartKey)] = Marked("0101", PairedStartKey, 2),
+        }, PairedStartKey));
+    }
 }
