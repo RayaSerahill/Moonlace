@@ -13,36 +13,37 @@ namespace Moonlace.App.ViewModels;
 
 /// <summary>
 /// One row of the animation retarget panel's left column: a modded animation
-/// and the emote/animation the user has picked for it, if any.
+/// and what the picked target means for it.
 /// </summary>
-public partial class AnimationAssignmentViewModel : ObservableObject
+public partial class AnimationRowViewModel : ObservableObject
 {
-    public AnimationAssignmentViewModel(AnimationBinding binding)
+    private readonly Action _inclusionChanged;
+
+    public AnimationRowViewModel(AnimationBinding binding, Action inclusionChanged)
     {
         Binding = binding;
+        _inclusionChanged = inclusionChanged;
     }
 
     public AnimationBinding Binding { get; }
 
     public string BindingLabel => Binding.Label;
 
+    /// <summary>Unticked animations are not moved; the saved mod keeps them on their own emote.</summary>
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(TargetLabel))]
-    [NotifyPropertyChangedFor(nameof(IsAssigned))]
-    private AnimationTimeline? _destination;
+    private bool _isIncluded = true;
 
-    public bool IsAssigned => Destination is not null;
+    [ObservableProperty]
+    private string _targetLabel = "";
 
-    public string TargetLabel => Destination is null
-        ? "→ unchanged"
-        : $"→ {Destination.DisplayName}";
+    partial void OnIsIncludedChanged(bool value) => _inclusionChanged();
 }
 
 /// <summary>
 /// "Retarget animation…" in the Mod tools menu: analyzes which emotes and
-/// animations a modpack replaces and lets the user rewire each one onto a
-/// different emote/animation, saved together as a new standalone .pmp.
-/// The input modpack is never modified.
+/// animations a modpack replaces and moves all of them onto the one
+/// emote/animation the user picks, saved as a new standalone .pmp. The input
+/// modpack is never modified.
 /// </summary>
 public partial class AnimationToolsViewModel : ViewModelBase
 {
@@ -62,14 +63,16 @@ public partial class AnimationToolsViewModel : ViewModelBase
     [ObservableProperty]
     private string _modName = "";
 
-    /// <summary>Left column: every modded animation with its (possibly empty) new target.</summary>
-    public ObservableCollection<AnimationAssignmentViewModel> Assignments { get; } = [];
+    /// <summary>Left column: every modded animation and where it ends up.</summary>
+    public ObservableCollection<AnimationRowViewModel> Animations { get; } = [];
 
     [ObservableProperty]
     private bool _hasBindings;
 
+    /// <summary>The one target for the whole mod; stays picked while the search hides it from the list.</summary>
     [ObservableProperty]
-    private AnimationAssignmentViewModel? _selectedAssignment;
+    [NotifyCanExecuteChangedFor(nameof(SaveRetargetedCommand))]
+    private AnimationTimeline? _destination;
 
     [ObservableProperty]
     private string _destinationSearch = "";
@@ -131,13 +134,17 @@ public partial class AnimationToolsViewModel : ViewModelBase
             ResultText = null;
             WarningsText = analysis.Notes.Count == 0 ? null : string.Join("\n", analysis.Notes);
 
-            Assignments.Clear();
+            Animations.Clear();
             foreach (var binding in analysis.Bindings)
-                Assignments.Add(new AnimationAssignmentViewModel(binding));
-            HasBindings = Assignments.Count > 0;
-            SelectedAssignment = Assignments.FirstOrDefault();
+                Animations.Add(new AnimationRowViewModel(binding, UpdateRoutes));
+            HasBindings = Animations.Count > 0;
+            Destination = null;
+            _syncingSelection = true;
+            DestinationSearch = "";
+            _syncingSelection = false;
+            RefreshDestinations();
+            UpdateRoutes();
             IsRetargetPanelOpen = true;
-            SaveRetargetedCommand.NotifyCanExecuteChanged();
         }
         catch (Exception ex)
         {
@@ -150,46 +157,52 @@ public partial class AnimationToolsViewModel : ViewModelBase
         }
     }
 
-    /// <summary>Selecting a row on the left loads its stored target into the picker on the right.</summary>
-    partial void OnSelectedAssignmentChanged(AnimationAssignmentViewModel? value)
-    {
-        _syncingSelection = true;
-        DestinationSearch = "";
-        _syncingSelection = false;
-        RefreshDestinations();
-    }
-
     partial void OnDestinationSearchChanged(string value)
     {
         if (!_syncingSelection)
             RefreshDestinations();
     }
 
-    /// <summary>Picking a destination on the right stores it on the selected row.</summary>
+    /// <summary>Picking a destination on the right applies to the whole mod.</summary>
     partial void OnSelectedDestinationChanged(AnimationTimeline? value)
     {
-        if (_syncingSelection || SelectedAssignment is not { } assignment)
-            return;
+        if (!_syncingSelection)
+            Destination = value;
+    }
 
-        assignment.Destination = value;
+    partial void OnDestinationChanged(AnimationTimeline? value) => UpdateRoutes();
+
+    private AnimationBinding[] IncludedBindings =>
+        Animations.Where(a => a.IsIncluded).Select(a => a.Binding).ToArray();
+
+    /// <summary>Shows on every row what the picked target does with it.</summary>
+    private void UpdateRoutes()
+    {
+        var routes = Destination is { } destination
+            ? _retargeter.RouteOnto(IncludedBindings, destination).ToDictionary(r => r.Binding)
+            : [];
+        foreach (var row in Animations)
+        {
+            row.TargetLabel = !row.IsIncluded ? "stays on its own emote"
+                : !routes.TryGetValue(row.Binding, out var route) ? "→ pick a target on the right"
+                : route.Kind switch
+                {
+                    AnimationRouteKind.Kept => "stays as it is (not a character animation)",
+                    AnimationRouteKind.LeftOut => $"left out: {route.Reason}",
+                    _ => $"→ {route.Destination!.Label}",
+                };
+        }
+
         SaveRetargetedCommand.NotifyCanExecuteChanged();
     }
 
     /// <summary>
-    /// Emotes and animations the selected one can move onto, filtered by the
+    /// Emotes and animations the mod can move onto, filtered by the
     /// search text. A search containing "/" also matches raw timeline keys
     /// (battle animations, facials, …) beyond the curated emote list.
     /// </summary>
     private void RefreshDestinations()
     {
-        var assignment = SelectedAssignment;
-        if (assignment is null)
-        {
-            DestinationChoices.Clear();
-            SelectedDestination = null;
-            return;
-        }
-
         var search = DestinationSearch.Trim();
         var matches = _catalog.Destinations
             .Where(d => search.Length == 0
@@ -211,14 +224,13 @@ public partial class AnimationToolsViewModel : ViewModelBase
         foreach (var choice in matches)
             DestinationChoices.Add(choice);
 
-        // Keep the row's stored target selected, even when the filter hides it.
-        var stored = assignment.Destination;
-        if (stored is not null)
+        // Keep the picked target selected, even when the filter hides it.
+        if (Destination is { } picked)
         {
-            var match = DestinationChoices.FirstOrDefault(c => c.Key == stored.Key);
+            var match = DestinationChoices.FirstOrDefault(c => c.Key == picked.Key);
             if (match is null)
-                DestinationChoices.Insert(0, stored);
-            SelectedDestination = match ?? stored;
+                DestinationChoices.Insert(0, picked);
+            SelectedDestination = match ?? picked;
         }
         else
         {
@@ -226,20 +238,6 @@ public partial class AnimationToolsViewModel : ViewModelBase
         }
 
         _syncingSelection = false;
-    }
-
-    /// <summary>Clears the selected row's target so its files are carried unchanged.</summary>
-    [RelayCommand]
-    private void ClearAssignment()
-    {
-        if (SelectedAssignment is not { } assignment)
-            return;
-
-        assignment.Destination = null;
-        _syncingSelection = true;
-        SelectedDestination = null;
-        _syncingSelection = false;
-        SaveRetargetedCommand.NotifyCanExecuteChanged();
     }
 
     /// <summary>
@@ -255,27 +253,16 @@ public partial class AnimationToolsViewModel : ViewModelBase
         return displayName.Replace('/', '-');
     }
 
-    private bool CanSaveRetargeted => !IsBusy && Assignments.Any(a => a.IsAssigned);
+    private bool CanSaveRetargeted => !IsBusy && Destination is not null && Animations.Any(a => a.IsIncluded);
 
     [RelayCommand(CanExecute = nameof(CanSaveRetargeted))]
     private async Task SaveRetargetedAsync()
     {
-        if (_modpackPath is null)
-            return;
-
-        var assignments = Assignments
-            .Where(a => a.Destination is not null)
-            .Select(a => new AnimationRetargetAssignment(a.Binding, a.Destination!))
-            .ToArray();
-        if (assignments.Length == 0)
+        if (_modpackPath is null || Destination is not { } destination)
             return;
 
         ErrorText = null;
-        var destinationNames = assignments
-            .Select(a => FileNameSafeDestination(a.Destination.DisplayName))
-            .Distinct()
-            .ToArray();
-        var suggestedName = $"{ModName} - {string.Join(" + ", destinationNames)}.pmp";
+        var suggestedName = $"{ModName} - {FileNameSafeDestination(destination.DisplayName)}.pmp";
         var output = await _files.SaveFileAsync(
             "Save retargeted modpack", suggestedName, "Penumbra Mod Package", ["*.pmp"]);
         if (output is null)
@@ -285,7 +272,7 @@ public partial class AnimationToolsViewModel : ViewModelBase
         BusyText = "Retargeting animations…";
         try
         {
-            var report = await _retargeter.RetargetAsync(_modpackPath, assignments, output);
+            var report = await _retargeter.RetargetAllAsync(_modpackPath, IncludedBindings, destination, output);
             ResultText = report.Summary() + $"\nSaved to {output}";
             WarningsText = report.Warnings.Count == 0 ? null : string.Join("\n", report.Warnings);
         }
@@ -305,8 +292,7 @@ public partial class AnimationToolsViewModel : ViewModelBase
 
     /// <summary>
     /// Dev/testing hook: runs the whole flow headlessly from a spec
-    /// "modpack|destination key or display name|output path", assigning the
-    /// modpack's first binding.
+    /// "modpack|destination key or display name|output path".
     /// </summary>
     public async Task RetargetHeadlessAsync(string spec)
     {
@@ -318,7 +304,7 @@ public partial class AnimationToolsViewModel : ViewModelBase
         }
 
         await AnalyzeAsync(parts[0]);
-        if (SelectedAssignment is not { } assignment)
+        if (!HasBindings)
         {
             ErrorText ??= "The modpack has no retargetable animations.";
             return;
@@ -329,10 +315,9 @@ public partial class AnimationToolsViewModel : ViewModelBase
             var destination = _catalog.Destinations.FirstOrDefault(d => d.Key == parts[1])
                 ?? _catalog.Destinations.First(d =>
                     d.DisplayName.Contains(parts[1], StringComparison.OrdinalIgnoreCase));
-            assignment.Destination = destination;
-            SaveRetargetedCommand.NotifyCanExecuteChanged();
-            var report = await _retargeter.RetargetAsync(
-                parts[0], [new AnimationRetargetAssignment(assignment.Binding, destination)], parts[2]);
+            Destination = destination;
+            RefreshDestinations();
+            var report = await _retargeter.RetargetAllAsync(parts[0], IncludedBindings, destination, parts[2]);
             ResultText = report.Summary() + $"\nSaved to {parts[2]}";
             WarningsText = report.Warnings.Count == 0 ? null : string.Join("\n", report.Warnings);
             _logger.LogInformation("Headless animation retarget: {Summary}", report.Summary());
