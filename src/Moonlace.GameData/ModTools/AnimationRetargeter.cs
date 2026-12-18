@@ -36,6 +36,26 @@ public sealed class AnimationBinding
 /// <summary>One retarget decision: this animation's files move onto that timeline.</summary>
 public sealed record AnimationRetargetAssignment(AnimationBinding Binding, AnimationTimeline Destination);
 
+/// <summary>What happens to one modded animation when the whole mod moves onto a single target.</summary>
+public enum AnimationRouteKind
+{
+    /// <summary>Its files land on <see cref="AnimationRoute.Destination"/>.</summary>
+    Moved,
+
+    /// <summary>It animates no character (a prop, a skill's effects, ...), so it stays where it is.</summary>
+    Kept,
+
+    /// <summary>The target has no free place for it, so the output goes without it.</summary>
+    LeftOut,
+}
+
+/// <summary>
+/// One modded animation's way onto the single target. <paramref name="Destination"/>
+/// is set for moved animations, <paramref name="Reason"/> for left out ones.
+/// </summary>
+public sealed record AnimationRoute(
+    AnimationBinding Binding, AnimationRouteKind Kind, AnimationTimeline? Destination = null, string Reason = "");
+
 public sealed class AnimationRetargetAnalysis
 {
     public required string ModName { get; init; }
@@ -56,6 +76,9 @@ public sealed class AnimationRetargetReport
 
     public int FilesRewired;
 
+    /// <summary>Race files written for races the mod reached only through the old animation's shared files.</summary>
+    public int RacesFilledIn;
+
     public int PapsRenamed;
 
     public int TimelinesDropped;
@@ -70,6 +93,8 @@ public sealed class AnimationRetargetReport
         {
             $"{FilesRewired} file{(FilesRewired == 1 ? "" : "s")} rewired: {string.Join("; ", AssignmentLabels)}",
         };
+        if (RacesFilledIn > 0)
+            parts.Add($"{RacesFilledIn} race file{(RacesFilledIn == 1 ? "" : "s")} added so every race the mod covers plays it");
         if (PapsRenamed > 0)
             parts.Add($"{PapsRenamed} animation container{(PapsRenamed == 1 ? "" : "s")} renamed to the destination's clip names");
         if (TimelinesDropped > 0)
@@ -81,9 +106,10 @@ public sealed class AnimationRetargetReport
 }
 
 /// <summary>
-/// Retargets a distributable animation modpack (.pmp / .ttmp2 / .ttmp) onto
-/// different emotes or animations, one assignment per modded timeline key.
-/// The .pap and .tmb game paths are remapped onto the destination key, and
+/// Retargets a distributable animation modpack (.pmp / .ttmp2 / .ttmp) onto a
+/// different emote or animation: the whole mod onto one target, or one
+/// assignment per modded timeline key. The .pap and .tmb game paths are
+/// remapped onto the destination key for every race the mod reaches, and
 /// pap animation clip names are patched (fixed-width header fields) to the
 /// names the destination's vanilla timeline references, so the motion
 /// actually plays on the new emote. Timelines the mod ships unmodified are
@@ -178,6 +204,76 @@ public sealed partial class AnimationRetargeter
         });
     }
 
+    /// <summary>
+    /// Decides where each animation goes when all of them move onto one
+    /// target. One animation leads and takes the target itself; parts of the
+    /// same emote (its intro, upper-body version, ...) follow onto the
+    /// target's matching parts. Only one animation can play on the target, so
+    /// unrelated ones are left out.
+    /// </summary>
+    public IReadOnlyList<AnimationRoute> RouteOnto(
+        IReadOnlyList<AnimationBinding> bindings, AnimationTimeline destination)
+    {
+        if (bindings.Count == 0)
+            return [];
+
+        var targetPart = _catalog.PartOf(destination.Key);
+        var lead = bindings
+            .OrderBy(b => b.RaceCodes.Count == 0)
+            .ThenBy(b => _catalog.PartOf(b.TimelineKey) != targetPart)
+            .ThenBy(b => b.TimelineKey == destination.Key)
+            .ThenBy(b => _catalog.PartOf(b.TimelineKey))
+            .First();
+
+        var taken = new HashSet<string>(StringComparer.Ordinal) { destination.Key };
+        return bindings.Select(Route).ToArray();
+
+        AnimationRoute Route(AnimationBinding binding)
+        {
+            if (binding == lead)
+                return new AnimationRoute(binding, AnimationRouteKind.Moved, destination);
+            if (!_catalog.IsSameAnimation(lead.TimelineKey, binding.TimelineKey))
+            {
+                return binding.RaceCodes.Count == 0 && lead.RaceCodes.Count > 0
+                    ? new AnimationRoute(binding, AnimationRouteKind.Kept)
+                    : new AnimationRoute(binding, AnimationRouteKind.LeftOut,
+                        Reason: $"{lead.DisplayName} ({lead.TimelineKey}) already plays there");
+            }
+
+            return _catalog.FindPart(destination.Key, _catalog.PartOf(binding.TimelineKey)) is { } key && taken.Add(key)
+                ? new AnimationRoute(binding, AnimationRouteKind.Moved, _catalog.Describe(key))
+                : new AnimationRoute(binding, AnimationRouteKind.LeftOut,
+                    Reason: $"{destination.DisplayName} has no matching part");
+        }
+    }
+
+    /// <summary>
+    /// Moves all of <paramref name="bindings"/> onto one target (see
+    /// <see cref="RouteOnto"/>) and writes the result as a new .pmp. Anything
+    /// else in the modpack is carried through unchanged.
+    /// </summary>
+    public Task<AnimationRetargetReport> RetargetAllAsync(
+        string modpackPath,
+        IReadOnlyList<AnimationBinding> bindings,
+        AnimationTimeline destination,
+        string outputPath,
+        CancellationToken ct = default)
+    {
+        return Task.Run(() =>
+        {
+            var routes = RouteOnto(bindings, destination);
+            var assignments = routes
+                .Where(r => r.Kind == AnimationRouteKind.Moved && r.Destination!.Key != r.Binding.TimelineKey)
+                .Select(r => new AnimationRetargetAssignment(r.Binding, r.Destination!))
+                .ToArray();
+            if (bindings.Count > 0 && assignments.Length == 0)
+                throw new AnimationRetargetException($"The mod already targets {destination.Label}; nothing to change.");
+            return Retarget(
+                modpackPath, assignments, routes.Where(r => r.Kind == AnimationRouteKind.LeftOut).ToArray(),
+                [destination.DisplayName], outputPath, ct);
+        }, ct);
+    }
+
     /// <summary>Convenience overload for a single assignment.</summary>
     public Task<AnimationRetargetReport> RetargetAsync(
         string modpackPath,
@@ -199,173 +295,251 @@ public sealed partial class AnimationRetargeter
         string outputPath,
         CancellationToken ct = default)
     {
-        return Task.Run(() =>
+        return Task.Run(() => Retarget(
+            modpackPath, assignments, [],
+            assignments.Select(a => a.Destination.DisplayName).Distinct().ToArray(), outputPath, ct), ct);
+    }
+
+    private AnimationRetargetReport Retarget(
+        string modpackPath,
+        IReadOnlyList<AnimationRetargetAssignment> assignments,
+        IReadOnlyList<AnimationRoute> leftOut,
+        IReadOnlyList<string> destinationNames,
+        string outputPath,
+        CancellationToken ct)
+    {
+        if (assignments.Count == 0)
+            throw new AnimationRetargetException("Assign at least one modded animation a new target.");
+        if (assignments.Select(a => a.Binding).Distinct().Count() != assignments.Count)
+            throw new AnimationRetargetException("Each modded animation can only have one new target.");
+        foreach (var assignment in assignments)
         {
-            if (assignments.Count == 0)
-                throw new AnimationRetargetException("Assign at least one modded animation a new target.");
-            if (assignments.Select(a => a.Binding).Distinct().Count() != assignments.Count)
-                throw new AnimationRetargetException("Each modded animation can only have one new target.");
-            foreach (var assignment in assignments)
+            if (assignment.Destination.Key == assignment.Binding.TimelineKey)
+                throw new AnimationRetargetException(
+                    $"{assignment.Binding.DisplayName} already targets {assignment.Destination.Key}; nothing to change.");
+        }
+
+        var report = new AnimationRetargetReport();
+        return ModpackExtraction.RunExtracted(_link, _logger, modpackPath, report.Warnings, (info, effective, root) =>
+        {
+            report.ModName = info.Name;
+            foreach (var route in leftOut)
+                report.Warnings.Add($"{route.Binding.DisplayName} ({route.Binding.TimelineKey}) was left out: {route.Reason}.");
+
+            var relByPath = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var (rawPath, rel) in effective)
             {
-                if (assignment.Destination.Key == assignment.Binding.TimelineKey)
-                    throw new AnimationRetargetException(
-                        $"{assignment.Binding.DisplayName} already targets {assignment.Destination.Key}; nothing to change.");
+                if (ModPaths.LooksLikeGamePath(rawPath)) // skips Penumbra's pseudo-keys for unused files
+                    relByPath.TryAdd(rawPath.ToLowerInvariant(), rel);
             }
 
-            var report = new AnimationRetargetReport();
-            return ModpackExtraction.RunExtracted(_link, _logger, modpackPath, report.Warnings, (info, effective, root) =>
+            // One source file can serve many races, so reads are cached.
+            var contents = new Dictionary<string, byte[]?>(StringComparer.Ordinal);
+            byte[]? Read(string path)
             {
-                report.ModName = info.Name;
-
-                var relByPath = new Dictionary<string, string>(StringComparer.Ordinal);
-                foreach (var (rawPath, rel) in effective)
-                    relByPath.TryAdd(rawPath.ToLowerInvariant(), rel);
-                byte[]? ReadBinding(string path) => relByPath.TryGetValue(path, out var rel)
-                    ? ModpackExtraction.ReadModFile(root, rel, path, report.Warnings)
-                    : null;
-
-                var plans = assignments.Select(a => BuildPlan(a, ReadBinding, report.Warnings)).ToArray();
-                report.AssignmentLabels.AddRange(plans.Select(p => p.Label));
-                var planByPath = new Dictionary<string, RetargetPlan>(StringComparer.Ordinal);
-                foreach (var plan in plans)
+                if (!contents.TryGetValue(path, out var bytes))
                 {
-                    foreach (var path in plan.Binding.GamePaths)
-                        planByPath[path] = plan;
+                    contents[path] = bytes = relByPath.TryGetValue(path, out var rel)
+                        ? ModpackExtraction.ReadModFile(root, rel, path, report.Warnings)
+                        : null;
                 }
 
-                var files = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-                foreach (var (rawPath, rel) in effective.OrderBy(kv => kv.Key, StringComparer.Ordinal))
-                {
-                    ct.ThrowIfCancellationRequested();
-                    if (!ModPaths.LooksLikeGamePath(rawPath))
-                        continue;
+                return bytes;
+            }
 
-                    var path = rawPath.ToLowerInvariant();
-                    var bytes = ModpackExtraction.ReadModFile(root, rel, path, report.Warnings);
-                    if (bytes is null)
-                        continue;
+            var files = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            foreach (var assignment in assignments)
+            {
+                ct.ThrowIfCancellationRequested();
+                MoveBinding(assignment, Read, files, report);
+            }
 
-                    if (planByPath.TryGetValue(path, out var plan))
-                    {
-                        if (!RetargetFile(plan, path, bytes, files, report))
-                            continue;
-                    }
-                    else
-                    {
-                        if (!files.TryAdd(path, bytes))
-                            report.Warnings.Add($"A retargeted file replaces the mod's own {path}.");
-                        report.FilesCarried++;
-                    }
-                }
+            if (report.FilesRewired == 0)
+                throw new AnimationRetargetException("None of the mod's files matched the assigned animations; nothing to retarget.");
 
-                if (report.FilesRewired == 0)
-                    throw new AnimationRetargetException("None of the mod's files matched the assigned animations; nothing to retarget.");
+            var handled = assignments.Select(a => a.Binding).Concat(leftOut.Select(r => r.Binding))
+                .SelectMany(b => b.GamePaths)
+                .ToHashSet(StringComparer.Ordinal);
+            foreach (var path in relByPath.Keys.Where(p => !handled.Contains(p)).Order(StringComparer.Ordinal))
+            {
+                ct.ThrowIfCancellationRequested();
+                if (Read(path) is not { } bytes)
+                    continue;
+                if (files.TryAdd(path, bytes))
+                    report.FilesCarried++;
+                else
+                    report.Warnings.Add($"A retargeted file replaces the mod's own {path}.");
+            }
 
-                var destinationNames = plans.Select(p => p.Assignment.Destination.DisplayName).Distinct().ToArray();
-                PmpExporter.Export(files, new PmpMetadata
-                {
-                    Name = $"{info.Name} → {string.Join(" + ", destinationNames)}",
-                    Description = $"Retargeted by Moonlace: {string.Join("; ", report.AssignmentLabels)}.",
-                }, outputPath);
+            PmpExporter.Export(files, new PmpMetadata
+            {
+                Name = $"{info.Name} → {string.Join(" + ", destinationNames)}",
+                Description = $"Retargeted by Moonlace: {string.Join("; ", report.AssignmentLabels)}.",
+            }, outputPath);
 
-                _logger.LogInformation("Retargeted \"{Mod}\": {Summary} → {Out}", info.Name, report.Summary(), outputPath);
-                return report;
-            });
-        }, ct);
+            _logger.LogInformation("Retargeted \"{Mod}\": {Summary} → {Out}", info.Name, report.Summary(), outputPath);
+            return report;
+        });
     }
 
-    /// <summary>Everything one assignment needs while files stream through.</summary>
-    private sealed class RetargetPlan
-    {
-        public required AnimationRetargetAssignment Assignment { get; init; }
-
-        public required string Label { get; init; }
-
-        /// <summary>The mod ships an edited .tmb, so its paps keep their own clip names to stay consistent with it.</summary>
-        public required bool HasCustomTimeline { get; init; }
-
-        public bool WarnedCustomTimeline;
-
-        public AnimationBinding Binding => Assignment.Binding;
-    }
-
-    private RetargetPlan BuildPlan(
-        AnimationRetargetAssignment assignment, Func<string, byte[]?> readBinding, List<string> warnings)
+    /// <summary>Writes one assignment's files onto its destination paths.</summary>
+    private void MoveBinding(
+        AnimationRetargetAssignment assignment,
+        Func<string, byte[]?> read,
+        Dictionary<string, byte[]> files,
+        AnimationRetargetReport report)
     {
         var (binding, destination) = assignment;
+        report.AssignmentLabels.Add(
+            $"{binding.DisplayName} ({binding.TimelineKey}) → {destination.DisplayName} ({destination.Key})");
+
+        var present = binding.GamePaths.Where(p => read(p) is not null).ToArray();
+        var timelines = present.Where(p => p.EndsWith(".tmb", StringComparison.Ordinal)).ToArray();
+        var paps = present.Where(p => p.EndsWith(".pap", StringComparison.Ordinal)).ToArray();
 
         // An unmodified timeline is redundant after the retarget (the
         // destination's own vanilla .tmb takes over), while an edited one is
-        // moved as-is and keeps referencing the mod's own clip names — the
+        // moved as-is and keeps referencing the mod's own clip names. The
         // paps then stay untouched so the pair remains consistent.
-        var hasCustomTimeline = false;
-        foreach (var path in binding.GamePaths.Where(p => p.EndsWith(".tmb", StringComparison.Ordinal)))
+        var hasCustomTimeline = timelines.Any(p => !IsVanillaTimeline(p, read(p)!));
+        if (hasCustomTimeline)
         {
-            if (readBinding(path) is { } modBytes && !IsVanillaTimeline(path, modBytes))
-                hasCustomTimeline = true;
+            report.Warnings.Add(paps.Length == 0
+                ? $"{binding.DisplayName}: the mod ships an edited timeline but no animation file; " +
+                  "the moved timeline still references the original animation clips and may not play correctly " +
+                  $"on {destination.DisplayName}."
+                : $"{binding.DisplayName}: the mod's edited timeline is moved as-is; its internal references " +
+                  "keep the mod's own animation clip names.");
+            foreach (var path in timelines)
+                Store(ReplaceKeyTail(path, binding.TimelineKey, destination.Key), read(path)!);
+        }
+        else
+        {
+            report.TimelinesDropped += timelines.Length;
         }
 
-        if (hasCustomTimeline && !binding.GamePaths.Any(p => p.EndsWith(".pap", StringComparison.Ordinal)))
-            warnings.Add(
-                $"{binding.DisplayName}: the mod ships an edited timeline but no animation file; " +
-                "the moved timeline still references the original animation clips and may not play correctly " +
-                $"on {destination.DisplayName}.");
-
-        return new RetargetPlan
-        {
-            Assignment = assignment,
-            Label = $"{binding.DisplayName} ({binding.TimelineKey}) → {destination.DisplayName} ({destination.Key})",
-            HasCustomTimeline = hasCustomTimeline,
-        };
-    }
-
-    /// <summary>Moves one binding file onto the destination key; returns false when the file is dropped.</summary>
-    private bool RetargetFile(
-        RetargetPlan plan, string path, byte[] bytes, Dictionary<string, byte[]> files, AnimationRetargetReport report)
-    {
-        var binding = plan.Binding;
-        var destination = plan.Assignment.Destination;
-
-        if (path.EndsWith(".tmb", StringComparison.Ordinal))
-        {
-            if (!plan.HasCustomTimeline)
-            {
-                report.TimelinesDropped++;
-                return false;
-            }
-
-            if (!plan.WarnedCustomTimeline)
-            {
-                plan.WarnedCustomTimeline = true;
-                report.Warnings.Add(
-                    $"{binding.DisplayName}: the mod's edited timeline is moved as-is; its internal references " +
-                    "keep the mod's own animation clip names.");
-            }
-        }
-        else if (!plan.HasCustomTimeline)
+        foreach (var (target, source) in PlanPaps(assignment, paps, hasCustomTimeline, read, report))
         {
             // The destination's vanilla timeline picks clips by name, so the
             // pap's fixed-width name fields are patched to the names the
             // destination expects (read from its vanilla pap).
-            bytes = RenameToDestinationClips(path, bytes, plan, report);
+            var bytes = read(source)!;
+            Store(target, hasCustomTimeline ? bytes : RenameToDestinationClips(source, target, bytes, destination, report));
         }
 
-        var mapped = ReplaceKeyTail(path, binding.TimelineKey, destination.Key);
-        if (files.ContainsKey(mapped))
-            report.Warnings.Add($"Two mod files map onto {mapped}; the later one wins.");
-        files[mapped] = bytes;
-        report.FilesRewired++;
-        return true;
+        void Store(string path, byte[] bytes)
+        {
+            if (files.ContainsKey(path))
+                report.Warnings.Add($"Two mod files map onto {path}; the later one wins.");
+            files[path] = bytes;
+            report.FilesRewired++;
+        }
     }
 
-    private byte[] RenameToDestinationClips(string papPath, byte[] bytes, RetargetPlan plan, AnimationRetargetReport report)
+    /// <summary>
+    /// Which mod file goes onto which destination path. Every pap keeps its
+    /// own race, and the races the mod reaches through fallback (it replaces
+    /// c0101 and the old animation has nothing closer for them) get a file
+    /// too wherever the destination has one of its own, which would
+    /// otherwise keep playing the vanilla animation.
+    /// </summary>
+    private SortedDictionary<string, string> PlanPaps(
+        AnimationRetargetAssignment assignment,
+        IReadOnlyList<string> paps,
+        bool hasCustomTimeline,
+        Func<string, byte[]?> read,
+        AnimationRetargetReport report)
     {
-        var destination = plan.Assignment.Destination;
-        var destNames = ReadVanillaClipNames(ReplaceKeyTail(papPath, plan.Binding.TimelineKey, destination.Key));
+        var (binding, destination) = assignment;
+        var sourceByTarget = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach (var path in paps)
+            sourceByTarget[ReplaceKeyTail(path, binding.TimelineKey, destination.Key)] = path;
+
+        // Paths that only differ in their race belong together: "…/c*/…".
+        foreach (var group in paps.Where(p => RaceDirRegex().IsMatch(p)).GroupBy(p => RaceDirRegex().Replace(p, "/c*/")))
+        {
+            var targetPattern = ReplaceKeyTail(group.Key, binding.TimelineKey, destination.Key);
+            string SourcePath(string race) => group.Key.Replace("*", race);
+            string TargetPath(string race) => targetPattern.Replace("*", race);
+
+            var modded = group.Select(p => RaceDirRegex().Match(p).Groups[1].Value).ToHashSet(StringComparer.Ordinal);
+            var races = AnimationRaces.Playable
+                .Select(race =>
+                {
+                    var chain = AnimationRaces.FallbackChain(race);
+                    // The first file that exists is the one that plays, whether it is the mod's or the game's.
+                    var source = chain.FirstOrDefault(r => modded.Contains(r) || GameHas(SourcePath(r)));
+                    return (
+                        Race: race,
+                        Source: source is not null && modded.Contains(source) ? SourcePath(source) : null,
+                        Target: chain.FirstOrDefault(r => GameHas(TargetPath(r))) is { } target ? TargetPath(target) : null,
+                        Distance: chain.TakeWhile(r => !GameHas(TargetPath(r))).Count());
+                })
+                .Where(r => r.Target is not null)
+                .ToArray();
+
+            foreach (var sharing in races.Where(r => r.Source is not null).GroupBy(r => r.Target!))
+            {
+                if (sourceByTarget.TryAdd(sharing.Key, sharing.MinBy(r => r.Distance).Source!))
+                    report.RacesFilledIn++;
+            }
+
+            var playing = races.Where(r => sourceByTarget.ContainsKey(r.Target!)).ToArray();
+            WarnAboutRaces(
+                destination, hasCustomTimeline, report,
+                playing: playing.Select(r => r.Race).ToArray(),
+                untouched: races.Except(playing).Select(r => r.Race).ToArray(),
+                dragged: playing.Where(r => r.Source is null).Select(r => r.Race).ToArray(),
+                borrowed: playing
+                    .Where(r => r.Source is not null && !read(r.Source)!.AsSpan().SequenceEqual(read(sourceByTarget[r.Target!])))
+                    .Select(r => r.Race).ToArray());
+        }
+
+        return sourceByTarget;
+    }
+
+    /// <summary>Says which races the retargeted animation does not serve exactly like the original mod did.</summary>
+    private static void WarnAboutRaces(
+        AnimationTimeline destination,
+        bool hasCustomTimeline,
+        AnimationRetargetReport report,
+        string[] playing,
+        string[] untouched,
+        string[] dragged,
+        string[] borrowed)
+    {
+        static string List(string[] races) => string.Join(", ", races.Select(AnimationRaces.Label));
+
+        if (untouched.Length > 0)
+        {
+            var who = playing.Length < untouched.Length
+                ? $"only {List(playing)} will play the mod. It has nothing for the other races, which"
+                : $"the mod has nothing for {List(untouched)}, which";
+            report.Warnings.Add($"{destination.Label}: {who} " + (hasCustomTimeline
+                ? "may not animate at all, because the mod's edited timeline looks for its own clips."
+                : "keep the game's own animation."));
+        }
+
+        if (dragged.Length > 0)
+            report.Warnings.Add(
+                $"{destination.Label}: {List(dragged)} will play the mod too, because the game has them share " +
+                "a file with a race the mod covers.");
+        if (borrowed.Length > 0)
+            report.Warnings.Add(
+                $"{destination.Label}: the game has no separate file for {List(borrowed)}, so they play " +
+                "the mod's version for another race.");
+    }
+
+    private bool GameHas(string path) => _gameData.Lumina.FileExists(path);
+
+    private byte[] RenameToDestinationClips(
+        string source, string target, byte[] bytes, AnimationTimeline destination, AnimationRetargetReport report)
+    {
+        var destNames = ReadVanillaClipNames(target);
         if (destNames.Count == 0)
         {
-            report.Warnings.Add(
-                $"The game ships no {destination.Key} animation matching {papPath}; " +
+            WarnOnce(
+                $"The game ships no {destination.Key} animation matching {source}; " +
                 "the file keeps its original clip names and may not play.");
             return bytes;
         }
@@ -383,15 +557,22 @@ public sealed partial class AnimationRetargeter
             if (!ReferenceEquals(renamed, bytes))
                 report.PapsRenamed++;
             if (index + 1 > destNames.Count)
-                report.Warnings.Add(
-                    $"{papPath} holds {index + 1} animation clips but {destination.Key} only names {destNames.Count}; " +
+                WarnOnce(
+                    $"{source} holds {index + 1} animation clips but {destination.Key} only names {destNames.Count}; " +
                     "the extra clips keep their names.");
             return renamed;
         }
         catch (PapParseException ex)
         {
-            report.Warnings.Add($"{papPath} could not be patched ({ex.Message}): clip names kept as-is.");
+            WarnOnce($"{source} could not be patched ({ex.Message}): clip names kept as-is.");
             return bytes;
+        }
+
+        // One source can land on many races; saying it once is enough.
+        void WarnOnce(string warning)
+        {
+            if (!report.Warnings.Contains(warning))
+                report.Warnings.Add(warning);
         }
     }
 
