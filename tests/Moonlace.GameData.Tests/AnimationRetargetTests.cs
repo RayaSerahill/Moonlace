@@ -2,6 +2,7 @@ using System.IO.Compression;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging.Abstractions;
+using Moonlace.App.ViewModels;
 using Moonlace.Core.Penumbra;
 using Moonlace.GameData.ModTools;
 using Moonlace.GameData.Parsing;
@@ -442,5 +443,54 @@ public sealed class AnimationRetargetTests : IDisposable
             [PapPath("0101", PairedLoopKey)] = Marked("0101", PairedLoopKey, 1),
             [PapPath("0101", PairedStartKey)] = Marked("0101", PairedStartKey, 2),
         }, PairedStartKey));
+    }
+
+    private sealed class FixedPicker(string open, string save) : Moonlace.App.Services.IFilePickerService
+    {
+        public Task<string?> OpenFileAsync(string title, string filterName, IReadOnlyList<string> patterns)
+            => Task.FromResult<string?>(open);
+
+        public Task<string?> SaveFileAsync(string title, string suggestedFileName, string filterName, IReadOnlyList<string> patterns)
+            => Task.FromResult<string?>(save);
+    }
+
+    [SkippableFact]
+    public async Task PanelMovesTheWholeModWithASinglePick()
+    {
+        Skip.IfNot(TryInit());
+        var (catalog, retargeter) = CreateStack();
+        var pmp = WritePmp(new Dictionary<string, byte[]>
+        {
+            [PapPath("0101", DestinationKey)] = Marked("0101", DestinationKey, 1),
+            [PapPath("0101", PairedLoopKey)] = Marked("0101", PairedLoopKey, 2),
+            [PapPath("0101", PairedStartKey)] = Marked("0101", PairedStartKey, 3),
+        });
+        var output = Path.Combine(_tempRoot, "panel.pmp");
+        var panel = new AnimationToolsViewModel(
+            retargeter, catalog, new FixedPicker(pmp, output), NullLogger<AnimationToolsViewModel>.Instance);
+
+        await panel.OpenRetargetCommand.ExecuteAsync(null);
+        Assert.Equal(3, panel.Animations.Count);
+        Assert.False(panel.SaveRetargetedCommand.CanExecute(null));
+
+        // Leave cheer alone, send the rest away with one pick.
+        var cheer = panel.Animations.Single(a => a.Binding.TimelineKey == DestinationKey);
+        cheer.IsIncluded = false;
+        panel.DestinationSearch = "loop_emot08_loop";
+        panel.SelectedDestination = panel.DestinationChoices.Single(d => d.Key == "emote/loop_emot08_loop");
+
+        // Searching for something else does not lose the pick.
+        panel.DestinationSearch = "dance";
+        Assert.Equal("emote/loop_emot08_loop", panel.Destination?.Key);
+        Assert.Contains("stays", cheer.TargetLabel);
+        Assert.Contains("loop_emot08_start",
+            panel.Animations.Single(a => a.Binding.TimelineKey == PairedStartKey).TargetLabel);
+
+        await panel.SaveRetargetedCommand.ExecuteAsync(null);
+        Assert.Null(panel.ErrorText);
+        var files = ReadPmp(output);
+        Assert.Equal(1, files[PapPath("0101", DestinationKey)][^1]);
+        Assert.Equal(2, files[PapPath("0101", "emote/loop_emot08_loop")][^1]);
+        Assert.Equal(3, files[PapPath("0101", "emote/loop_emot08_start")][^1]);
     }
 }
