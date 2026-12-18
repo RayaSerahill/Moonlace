@@ -142,14 +142,67 @@ public sealed class AnimationRetargetTests : IDisposable
 
         var renamed = PapAnimations.RenameAnimations(pap, _ => "cbem_moonlace_test");
         Assert.NotSame(pap, renamed);
-        Assert.Equal(pap.Length, renamed.Length);
         Assert.All(PapAnimations.ReadNames(renamed), n => Assert.Equal("cbem_moonlace_test", n));
+        Assert.Equal(["cbem_moonlace_test"], TimelineMotions(renamed));
 
-        // Untouched rename returns the same instance, and everything outside
-        // the name fields is byte-identical after a real rename.
+        // Untouched rename returns the same instance, and the motion data
+        // between the names and the timelines is byte-identical.
         Assert.Same(pap, PapAnimations.RenameAnimations(pap, _ => null));
-        var restored = PapAnimations.RenameAnimations(renamed, _ => names[0]);
-        Assert.Equal(pap, restored);
+        Assert.Same(pap, PapAnimations.RenameAnimations(pap, n => n));
+        var havok = BitConverter.ToInt32(pap, 0x12);
+        var footer = BitConverter.ToInt32(pap, 0x16);
+        Assert.Equal(pap[havok..footer], renamed[havok..footer]);
+        Assert.Equal(names, TimelineMotions(PapAnimations.RenameAnimations(renamed, _ => names[0])));
+    }
+
+    /// <summary>The motion each embedded timeline plays (its C009 entry), read independently of the patcher.</summary>
+    private static List<string> TimelineMotions(byte[] pap)
+    {
+        static string Text(byte[] data, int at) =>
+            System.Text.Encoding.ASCII.GetString(data, at, Array.IndexOf(data, (byte)0, at) - at);
+
+        var motions = new List<string>();
+        var footer = BitConverter.ToInt32(pap, 0x16);
+        var offset = footer;
+        for (var clip = 0; clip < BitConverter.ToUInt16(pap, 0x08); clip++)
+        {
+            Assert.Equal("TMLB", System.Text.Encoding.ASCII.GetString(pap, offset, 4));
+            var end = offset + BitConverter.ToInt32(pap, offset + 4);
+            var entry = offset + 12;
+            for (var i = BitConverter.ToInt32(pap, offset + 8); i > 0; i--)
+            {
+                if (System.Text.Encoding.ASCII.GetString(pap, entry, 4) == "C009")
+                {
+                    var at = entry + 8 + BitConverter.ToInt32(pap, entry + 0x14);
+                    Assert.InRange(at, offset, end - 1);
+                    motions.Add(Text(pap, at));
+                }
+
+                entry += BitConverter.ToInt32(pap, entry + 4);
+            }
+
+            offset = footer + (end - footer + 3) / 4 * 4;
+        }
+
+        Assert.InRange(pap.Length, offset - 3, offset);
+        return motions;
+    }
+
+    [SkippableFact]
+    public void RenamingReachesTheTimelineOfEveryClip()
+    {
+        Skip.IfNot(TryInit());
+        // Miqo'te ♀ dance holds two clips (body and face), so two timelines that shift when the first grows.
+        var pap = Vanilla(PapPath("0801", SourceKey));
+        Assert.Equal(["cbem_dance", "cbep_e_dance"], TimelineMotions(pap));
+
+        var renamed = PapAnimations.RenameAnimations(pap, n => n + "_moonlace");
+        Assert.Equal(["cbem_dance_moonlace", "cbep_e_dance_moonlace"], PapAnimations.ReadNames(renamed));
+        Assert.Equal(["cbem_dance_moonlace", "cbep_e_dance_moonlace"], TimelineMotions(renamed));
+
+        // Renaming only one leaves the other alone.
+        var half = PapAnimations.RenameAnimations(pap, n => n == "cbem_dance" ? "cbem_x" : null);
+        Assert.Equal(["cbem_x", "cbep_e_dance"], TimelineMotions(half));
     }
 
     [SkippableFact]
@@ -219,9 +272,9 @@ public sealed class AnimationRetargetTests : IDisposable
             var vanilla = _service.Lumina.GetFile(PapPath(race, DestinationKey))!.Data;
             Assert.Equal(PapAnimations.ReadNames(vanilla), PapAnimations.ReadNames(moved));
 
-            // The havok payload is untouched: same bytes as the source pap
-            // outside the renamed fields.
-            Assert.Equal(files[PapPath(race, SourceKey)].Length, moved.Length);
+            // The clip has to be found under that name from inside the pap
+            // too, or the face changes while the body stands still.
+            Assert.Equal(PapAnimations.ReadNames(moved), TimelineMotions(moved));
         }
     }
 
@@ -285,11 +338,14 @@ public sealed class AnimationRetargetTests : IDisposable
 
     private byte[] Vanilla(string path) => _service.Lumina.GetFile(path)!.Data;
 
-    /// <summary>The race's vanilla pap with a recognizable last byte, so tests can tell whose file went where.</summary>
+    /// <summary>The header's model id: informational and never patched, so it can tell whose file went where.</summary>
+    private const int MarkerOffset = 0x0a;
+
+    /// <summary>The race's vanilla pap with a recognizable marker in it.</summary>
     private byte[] Marked(string race, string key, byte marker)
     {
         var bytes = (byte[])Vanilla(PapPath(race, key)).Clone();
-        bytes[^1] = marker;
+        bytes[MarkerOffset] = marker;
         return bytes;
     }
 
@@ -345,8 +401,9 @@ public sealed class AnimationRetargetTests : IDisposable
             // Roegadyn ♂ and Hrothgar ♂ share a body, so do the Lalafell.
             var expected = race is "0901" or "1501" ? 9 : race is "1101" or "1201" ? 11 : 1;
             var moved = files[PapPath(race, SourceKey)];
-            Assert.Equal(expected, moved[^1]);
+            Assert.Equal(expected, moved[MarkerOffset]);
             Assert.Equal(PapAnimations.ReadNames(Vanilla(PapPath(race, SourceKey)))[0], PapAnimations.ReadNames(moved)[0]);
+            Assert.Equal(PapAnimations.ReadNames(moved), TimelineMotions(moved));
         }
     }
 
@@ -374,7 +431,7 @@ public sealed class AnimationRetargetTests : IDisposable
             [PapPath("1401", SourceKey)] = Marked("1401", SourceKey, 14),
         }, LoopKey);
 
-        Assert.Equal(14, files[PapPath("0101", LoopKey)][^1]);
+        Assert.Equal(14, files[PapPath("0101", LoopKey)][MarkerOffset]);
         Assert.DoesNotContain(PapPath("0901", LoopKey), files.Keys);
         Assert.Contains(report.Warnings, w => w.Contains("Midlander ♂") && w.Contains("will play the mod too"));
     }
@@ -389,8 +446,8 @@ public sealed class AnimationRetargetTests : IDisposable
             [PapPath("0101", PairedStartKey)] = Marked("0101", PairedStartKey, 2),
         }, "emote/loop_emot08_loop");
 
-        Assert.Equal(1, files[PapPath("0101", "emote/loop_emot08_loop")][^1]);
-        Assert.Equal(2, files[PapPath("0101", "emote/loop_emot08_start")][^1]);
+        Assert.Equal(1, files[PapPath("0101", "emote/loop_emot08_loop")][MarkerOffset]);
+        Assert.Equal(2, files[PapPath("0101", "emote/loop_emot08_start")][MarkerOffset]);
         Assert.DoesNotContain(files.Keys, k => k.Contains("emot23"));
 
         // Poses without an Emote row are paired by name.
@@ -413,7 +470,7 @@ public sealed class AnimationRetargetTests : IDisposable
         }, target);
 
         // Cheer comes first and takes the target, dance has no place left, the prop stays.
-        Assert.Equal(1, files[PapPath("0101", target)][^1]);
+        Assert.Equal(1, files[PapPath("0101", target)][MarkerOffset]);
         Assert.DoesNotContain(files.Keys, k => k.EndsWith(SourceKey + ".pap", StringComparison.Ordinal));
         Assert.Contains(report.Warnings, w => w.Contains(SourceKey) && w.Contains("left out"));
         Assert.Equal([1, 2, 3], files[prop]);
@@ -489,8 +546,8 @@ public sealed class AnimationRetargetTests : IDisposable
         await panel.SaveRetargetedCommand.ExecuteAsync(null);
         Assert.Null(panel.ErrorText);
         var files = ReadPmp(output);
-        Assert.Equal(1, files[PapPath("0101", DestinationKey)][^1]);
-        Assert.Equal(2, files[PapPath("0101", "emote/loop_emot08_loop")][^1]);
-        Assert.Equal(3, files[PapPath("0101", "emote/loop_emot08_start")][^1]);
+        Assert.Equal(1, files[PapPath("0101", DestinationKey)][MarkerOffset]);
+        Assert.Equal(2, files[PapPath("0101", "emote/loop_emot08_loop")][MarkerOffset]);
+        Assert.Equal(3, files[PapPath("0101", "emote/loop_emot08_start")][MarkerOffset]);
     }
 }
