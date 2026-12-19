@@ -398,7 +398,7 @@
                     <TextBlock DockPanel.Dock="Top" Classes="dim" FontSize="12" Margin="0,2,0,0"
                                Text="{Binding AnimationTools.ModName}" TextTrimming="CharacterEllipsis" />
                     <TextBlock DockPanel.Dock="Top" Classes="dim" FontSize="12" TextWrapping="Wrap" Margin="0,6,0,10"
-                               Text="Give each modded animation a new emote or animation on the right; ones left unchanged are carried as they are. A new .pmp is saved, the selected modpack itself is not touched." />
+                               Text="Pick one new emote or animation and the whole mod moves there, for every race and gender it covers. Untick an animation to leave it on its own emote. A new .pmp is saved, the selected modpack itself is not touched." />
 
                     <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Spacing="8"
                                 HorizontalAlignment="Right" Margin="0,14,0,0">
@@ -424,30 +424,32 @@
                                IsVisible="{Binding !AnimationTools.HasBindings}" />
 
                     <Grid ColumnDefinitions="330,16,*" IsVisible="{Binding AnimationTools.HasBindings}">
-                        <!-- Left: every animation the mod affects, with its assigned target -->
+                        <!-- Left: every animation the mod affects, and where it ends up -->
                         <DockPanel Grid.Column="0">
                             <TextBlock DockPanel.Dock="Top" Text="Affected animations" FontWeight="SemiBold"
                                        FontSize="13" Margin="0,0,0,6" />
-                            <ListBox FontSize="12" MaxHeight="360"
-                                     ItemsSource="{Binding AnimationTools.Assignments}"
-                                     SelectedItem="{Binding AnimationTools.SelectedAssignment}">
-                                <ListBox.ItemTemplate>
-                                    <DataTemplate x:DataType="vm:AnimationAssignmentViewModel">
-                                        <StackPanel Spacing="2">
-                                            <TextBlock Text="{Binding BindingLabel}" FontSize="12"
-                                                       TextTrimming="CharacterEllipsis" />
-                                            <TextBlock Text="{Binding TargetLabel}" FontSize="11"
-                                                       Foreground="{StaticResource MoonAccentDimBrush}"
-                                                       TextTrimming="CharacterEllipsis" />
-                                        </StackPanel>
-                                    </DataTemplate>
-                                </ListBox.ItemTemplate>
-                            </ListBox>
+                            <ScrollViewer MaxHeight="360">
+                                <ItemsControl ItemsSource="{Binding AnimationTools.Animations}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:AnimationRowViewModel">
+                                            <CheckBox FontSize="12" IsChecked="{Binding IsIncluded}">
+                                                <StackPanel Spacing="2">
+                                                    <TextBlock Text="{Binding BindingLabel}" FontSize="12"
+                                                               TextWrapping="Wrap" />
+                                                    <TextBlock Text="{Binding TargetLabel}" FontSize="11"
+                                                               Foreground="{StaticResource MoonAccentDimBrush}"
+                                                               TextWrapping="Wrap" />
+                                                </StackPanel>
+                                            </CheckBox>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </ScrollViewer>
                         </DockPanel>
 
-                        <!-- Right: the selected animation's new target -->
+                        <!-- Right: the one target for the whole mod -->
                         <DockPanel Grid.Column="2">
-                            <TextBlock DockPanel.Dock="Top" Text="New emote or animation for the selection"
+                            <TextBlock DockPanel.Dock="Top" Text="New emote or animation"
                                        FontWeight="SemiBold" FontSize="13" Margin="0,0,0,6" />
                             <StackPanel Spacing="6">
                                 <TextBox Watermark="Search emotes (a search with / also matches raw timeline keys)"
@@ -463,8 +465,6 @@
                                         </DataTemplate>
                                     </ListBox.ItemTemplate>
                                 </ListBox>
-                                <Button Content="Leave unchanged" FontSize="12" HorizontalAlignment="Right"
-                                        Command="{Binding AnimationTools.ClearAssignmentCommand}" />
                             </StackPanel>
                         </DockPanel>
                     </Grid>

@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Moonlace.Core.Session;
@@ -73,10 +74,22 @@ public static class PmpExporter
             ["Website"] = "",
         };
 
-        var fileMap = files.Keys.ToDictionary(
-            gamePath => gamePath,
-            gamePath => "files/" + gamePath.Replace('/', '_'),
-            StringComparer.Ordinal);
+        // Files with the same content are packaged once and shared by every
+        // game path that uses them (one animation often serves many races).
+        var fileMap = new Dictionary<string, string>(StringComparer.Ordinal);
+        var packaged = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        var nameByContent = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (gamePath, bytes) in files)
+        {
+            var hash = Convert.ToHexString(SHA256.HashData(bytes));
+            if (!nameByContent.TryGetValue(hash, out var name))
+            {
+                name = nameByContent[hash] = "files/" + gamePath.Replace('/', '_');
+                packaged[name] = bytes;
+            }
+
+            fileMap[gamePath] = name;
+        }
 
         var manipulationList = new JsonArray();
         foreach (var manipulation in manipulations ?? [])
@@ -100,9 +113,9 @@ public static class PmpExporter
             {
                 WriteJsonEntry(zip, "meta.json", meta);
                 WriteJsonEntry(zip, "default_mod.json", defaultMod);
-                foreach (var (gamePath, bytes) in files)
+                foreach (var (name, bytes) in packaged)
                 {
-                    var entry = zip.CreateEntry(fileMap[gamePath], CompressionLevel.Optimal);
+                    var entry = zip.CreateEntry(name, CompressionLevel.Optimal);
                     using var stream = entry.Open();
                     stream.Write(bytes);
                 }

@@ -13,6 +13,20 @@ public sealed record AnimationTimeline(string Key, string DisplayName)
     public string Label => $"{DisplayName} · {Key}";
 }
 
+/// <summary>The part of an emote one timeline plays.</summary>
+internal enum AnimationPart
+{
+    Main,
+    Start,
+    End,
+    UpperBody,
+    Additive,
+    SittingJ,
+    SittingS,
+    Facial,
+    Other,
+}
+
 /// <summary>
 /// Lookup service over the ActionTimeline and Emote sheets: matches modded
 /// game paths to the timeline key they belong to, labels keys with the
@@ -32,6 +46,8 @@ public sealed partial class AnimationTimelineCatalog
     private sealed record Loaded(
         HashSet<string> AllKeys,
         Dictionary<string, string> DisplayNames,
+        Dictionary<string, AnimationPart> Parts,
+        Dictionary<string, string[]> Siblings,
         IReadOnlyList<AnimationTimeline> Destinations);
 
     public AnimationTimelineCatalog(LuminaGameDataService gameData)
@@ -75,6 +91,44 @@ public sealed partial class AnimationTimelineCatalog
         return null;
     }
 
+    /// <summary>Which part of its emote a timeline plays: the animation itself, the intro before it, a variant, ...</summary>
+    internal AnimationPart PartOf(string key) =>
+        Load().Parts.TryGetValue(key, out var part) ? part
+        : key.EndsWith("_start", StringComparison.Ordinal) ? AnimationPart.Start
+        : key.EndsWith("_end", StringComparison.Ordinal) ? AnimationPart.End
+        : AnimationPart.Main;
+
+    /// <summary>True when both timelines belong to the same emote or pose, e.g. its intro and its loop.</summary>
+    internal bool IsSameAnimation(string key, string otherKey) =>
+        key == otherKey
+        || Stem(key) == Stem(otherKey)
+        || (Load().Siblings.TryGetValue(key, out var siblings) && siblings.Contains(otherKey));
+
+    /// <summary>
+    /// The timeline that plays <paramref name="part"/> of the emote or pose
+    /// <paramref name="key"/> belongs to, or null when it has no such part.
+    /// </summary>
+    internal string? FindPart(string key, AnimationPart part)
+    {
+        if (PartOf(key) == part)
+            return key;
+        if (Load().Siblings.TryGetValue(key, out var siblings)
+            && siblings.FirstOrDefault(s => PartOf(s) == part) is { } sibling)
+            return sibling;
+
+        // Poses beyond the first few have no Emote row; only the key says what belongs together.
+        string[] suffixes = part switch
+        {
+            AnimationPart.Main => ["_loop", ""],
+            AnimationPart.Start => ["_start"],
+            AnimationPart.End => ["_end"],
+            _ => [],
+        };
+        return suffixes.Select(s => Stem(key) + s).FirstOrDefault(IsKnownKey);
+    }
+
+    private static string Stem(string key) => PhaseSuffixRegex().Replace(key, "");
+
     private Loaded Load()
     {
         if (_loaded is { } loaded)
@@ -97,8 +151,12 @@ public sealed partial class AnimationTimelineCatalog
         // and a count. Nameless emote rows (the /cpose families) contribute
         // nothing — those keys get their friendly pose names instead.
         var emoteNames = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var parts = new Dictionary<string, AnimationPart>(StringComparer.Ordinal);
+        var siblings = new Dictionary<string, (int Slot, string[] Keys)>(StringComparer.Ordinal);
         foreach (var emote in _gameData.Lumina.GetExcelSheet<Emote>()!)
         {
+            CollectParts(emote, parts, siblings);
+
             var name = emote.Name.ExtractText();
             if (string.IsNullOrEmpty(name))
                 continue;
@@ -134,9 +192,58 @@ public sealed partial class AnimationTimelineCatalog
             .Select(k => new AnimationTimeline(k, displayNames.GetValueOrDefault(k) ?? FriendlyPoseName(k) ?? k))
             .OrderBy(t => t.DisplayName == t.Key)
             .ThenBy(t => t.DisplayName, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(t => parts.GetValueOrDefault(t.Key)) // an emote's animation before its intro
             .ToArray();
 
-        return new Loaded(allKeys, displayNames, destinations);
+        return new Loaded(
+            allKeys, displayNames, parts,
+            siblings.ToDictionary(kv => kv.Key, kv => kv.Value.Keys, StringComparer.Ordinal),
+            destinations);
+    }
+
+    /// <summary>
+    /// Records which part each of the emote's timelines plays. Slot 0 is the
+    /// animation and slot 1 its intro; the later slots are variants for
+    /// sitting, riding and the like, told apart by their key. Timelines
+    /// shared by several emotes keep the emote that uses them most directly.
+    /// </summary>
+    private static void CollectParts(
+        Emote emote, Dictionary<string, AnimationPart> parts, Dictionary<string, (int Slot, string[] Keys)> siblings)
+    {
+        var slots = emote.ActionTimeline
+            .Select((timeline, slot) => (
+                Slot: slot,
+                Key: timeline.RowId != 0 && timeline.IsValid ? timeline.Value.Key.ExtractText().ToLowerInvariant() : ""))
+            .Where(s => s.Key.Length > 0)
+            .ToArray();
+        var keys = slots.Select(s => s.Key).Distinct(StringComparer.Ordinal).ToArray();
+        foreach (var (slot, key) in slots)
+        {
+            if (siblings.TryGetValue(key, out var known) && known.Slot <= slot)
+                continue;
+            siblings[key] = (slot, keys);
+            parts[key] = slot switch
+            {
+                0 => AnimationPart.Main,
+                1 => AnimationPart.Start,
+                _ => VariantOf(key),
+            };
+        }
+    }
+
+    private static AnimationPart VariantOf(string key)
+    {
+        if (key.StartsWith("facial/", StringComparison.Ordinal))
+            return AnimationPart.Facial;
+        var name = key[(key.LastIndexOf('/') + 1)..];
+        return name.Split('_')[0] switch
+        {
+            "u" => AnimationPart.UpperBody,
+            "add" => AnimationPart.Additive,
+            "j" => AnimationPart.SittingJ,
+            "s" => AnimationPart.SittingS,
+            _ => AnimationPart.Other,
+        };
     }
 
     /// <summary>"emote/j_pose02_loop" → "Chair sitting pose 3", matching how players number the /cpose cycles (1-based).</summary>
@@ -160,4 +267,7 @@ public sealed partial class AnimationTimelineCatalog
 
     [GeneratedRegex(@"^emote/(j_|s_|l_)?pose(\d+)_(loop|start|end)$")]
     private static partial Regex PoseKeyRegex();
+
+    [GeneratedRegex("_(loop|start|end)$")]
+    private static partial Regex PhaseSuffixRegex();
 }

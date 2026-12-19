@@ -28,7 +28,7 @@ Your actual FFXIV installation stays read-only the entire time.
   Take a mod made for one gear piece and rewire it onto a different item, slot, or race and gender combination, then save it as a new standalone PMP. Each affected model can go to its own destination, even across slots.
 
 * **Retarget animation mods onto other emotes**
-  Move a custom emote, idle, or sitting pose onto a different emote. Moonlace patches the animation clip names so the destination timeline actually plays them, and saves the result as a new PMP.
+  Move a custom emote, idle, or sitting pose onto a different emote, for every race and gender the mod covers. Moonlace patches the animation clip names so the destination timeline actually plays them, and saves the result as a new PMP.
 
 * **Live-edit Penumbra mods**
   Link an installed Penumbra mod and edit its files directly. Moonlace respects the mod's option structure and backs up every file before its first change, so the whole session can be reverted later.
@@ -234,7 +234,7 @@ Moonlace remaps the paths, patches the model's material references, and pulls in
 Mod tools → Retarget animation...
 ```
 
-Pick an animation modpack (a custom emote, idle, or sitting pose) and choose a new emote or animation for each part of it. The searchable destination list covers every emote, complete with slash commands, plus friendly names for the nameless sitting pose families.
+Pick an animation modpack (a custom emote, idle, or sitting pose) and choose the one emote or animation it should play on. Everything in the mod moves there, intros and loops included, and every race and gender the mod covers comes along. Untick anything that should stay on its own emote. The searchable destination list covers every emote, complete with slash commands, plus friendly names for the nameless sitting pose families.
 
 The tricky part happens automatically: animation files reference their clips by name, so Moonlace patches the clip names to match the destination, letting the destination's own timeline pick them up. Edited timelines travel along with their animations so the pair stays consistent.
 
